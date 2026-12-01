@@ -215,7 +215,8 @@
             '<div class="w-11 shrink-0 text-center leading-tight"><div class="text-[11px] font-medium text-muted">' + E.MONTHS[p.m - 1] + '</div><div class="text-lg font-semibold">' + p.d + "</div></div>" +
             '<div class="min-w-0 flex-1"><div class="truncate font-medium">' + esc(e.description) + "</div>" +
             '<div class="flex items-center gap-1.5 text-[13px] text-muted">' + dot(e.category) + C[e.category] + (e.recurring ? ", repeats" : "") +
-            (e.estimated ? '<span class="tag">estimate</span>' : e.whatIf ? '<span class="tag">what-if</span>' : "") + "</div></div>" +
+            (e.estimated ? '<span class="tag">estimate</span>' : e.whatIf ? '<span class="tag">what-if</span>' : "") +
+            (e.early ? '<span>after ' + E.money(e.early) + " paid early</span>" : "") + "</div></div>" +
             '<div class="text-right">' + amount(e.amount) +
             (i === point.events.length - 1 ? '<div class="text-[12px] text-muted">' + E.money(point.balance) + " after</div>" : "") + "</div></li>";
         });
@@ -274,10 +275,11 @@
       for (var i = 0; i < 3; i++) if (ka[i] !== kb[i]) return ka[i] < kb[i] ? -1 : 1;
       return 0;
     });
+    var paidOff = E.statementReductions(rows);
     function item(r, detail) {
       return '<li><a href="#transactions" data-edit="' + esc(r.id) + '" class="row-link ' + (E.isActive(r) ? "" : "opacity-50") + '">' +
         '<div class="min-w-0 flex-1"><div class="truncate font-medium">' + esc(r.description) + "</div>" +
-        '<div class="flex items-center gap-1.5 text-[13px] text-muted">' + dot(r.category) + detail + (r.estimate === E.ASSUMED ? '<span class="tag">estimate</span>' : "") + "</div></div>" + amount(r.amount) + "</a></li>";
+        '<div class="flex items-center gap-1.5 text-[13px] text-muted">' + dot(r.category) + detail + (r.estimate === E.ASSUMED ? '<span class="tag">estimate</span>' : "") + (paidOff[r.id] ? ", " + E.money(paidOff[r.id]) + " paid early" : "") + "</div></div>" + amount(r.amount + (paidOff[r.id] || 0)) + "</a></li>";
     }
     var byName = function (a, b) {
       var ka = [E.isActive(a) ? 0 : 1, a.description.toLowerCase(), a.id], kb = [E.isActive(b) ? 0 : 1, b.description.toLowerCase(), b.id];
@@ -308,8 +310,7 @@
     if (cards.length) {
       h += '<ul class="panel divide-y divide-rule">' + cards.map(function (card) {
         var n = E.nextPayment(rows, card, today), paused = !E.isActive(card);
-        var right = n.entered ? amount(n.entered.amount) + '<div class="text-[12px] text-muted">' + E.fmtDate(n.due, false) + ", entered</div>"
-          : n.estimate ? amount(-n.estimate.cents) + '<div class="text-[12px] text-muted">' + E.fmtDate(n.due, false) + ", estimate</div>"
+        var right = n.amount !== null ? amount(-n.amount) + '<div class="text-[12px] text-muted">' + E.fmtDate(n.due, false) + (n.entered ? ", entered" : ", estimate") + (n.early ? ", " + E.money(n.early) + " paid early" : "") + "</div>"
           : '<span class="text-[13px] text-muted">No estimate yet</span>';
         return '<li><a href="#transactions" data-card="' + esc(card.id) + '" class="row-link ' + (paused ? "opacity-50" : "") + '">' +
           '<div class="min-w-0 flex-1"><div class="truncate font-medium">' + esc(card.description) + "</div>" +
@@ -379,6 +380,8 @@
             (kind === p[0] ? "bg-ink text-paper" : "text-muted") + '"' + (kind === p[0] ? ' aria-current="true"' : "") + ">" + p[1] + "</a>";
         }).join("") + "</div>";
     }
+    var earlyCard = row && row.estimate === E.EARLY ? findCard(row.card) : null;
+    if (earlyCard) h += '<p class="hint mt-3">An early payment toward <a href="#transactions" data-card="' + esc(earlyCard.id) + '" class="font-semibold text-ledger">' + esc(earlyCard.description) + "</a>. Its amount comes off the card payment due next after its date. Delete it to undo that.</p>";
     h += '<form data-action="tx" class="mt-5 space-y-5" novalidate>' +
       '<div><label class="label" for="description">Name</label>' +
       '<input class="field" id="description" name="description" value="' + esc(form.description) + '" maxlength="80" autocomplete="off" placeholder="' + (kind === "onetime" ? "Visa payment" : "Rent") + '"' + invalid("description") + ">" +
@@ -430,6 +433,23 @@
         h += '<p class="panel mt-3 px-4 py-4 hint">The next three payments already have a statement entered.</p>';
       }
       h += "</section>";
+      var nxt = E.nextPayment(rows, card, today), ef = v.early || { amount: "", date: E.iso(today) };
+      h += '<section class="mt-8" id="early"><h2 class="section-title">Pay early</h2>' +
+        '<p class="hint mt-1">Sent money to the card ahead of the due date? Record it here. It leaves your balance on the day you paid, and the same amount comes off the card payment it counts toward. ' + helpLink("cards") + "</p>" +
+        '<p class="mt-3 text-sm">' + (nxt.amount !== null
+          ? "Next payment, due " + E.fmtDate(nxt.due) + ': <span class="font-semibold">' + E.money(nxt.amount) + '</span> <span class="text-muted">(' + (nxt.entered ? "statement" : "estimate") + (nxt.early ? " of " + E.money(nxt.amount + nxt.early) + ", less " + E.money(nxt.early) + " paid early" : "") + ")</span>"
+          : '<span class="text-muted">Next payment is due ' + E.fmtDate(nxt.due) + ". There is no statement or estimate for it yet, so an early payment has nothing to come off.</span>") + "</p>" +
+        '<form data-action="early" class="panel mt-3 grid gap-4 p-4 sm:grid-cols-2" novalidate>' +
+        '<div><label class="label" for="early-date">Date paid</label><input class="field" type="date" id="early-date" name="date" value="' + esc(ef.date) + '"></div>' +
+        '<div><label class="label" for="early-amount">Amount paid</label>' + moneyField("early-amount", "amount", ef.amount, "300.00") + "</div>" +
+        '<div class="sm:col-span-2">' + fieldError(errors, "early") + '<button class="btn-quiet w-full">Save early payment</button></div></form>';
+      var earlies = E.earlyPayments(rows, card).slice(-6).reverse();
+      if (earlies.length) {
+        h += '<ul class="panel mt-3 divide-y divide-rule">' + earlies.map(function (r) {
+          return '<li><a href="#transactions" data-edit="' + esc(r.id) + '" class="row-link"><div class="min-w-0 flex-1"><div class="font-medium">Paid ' + E.fmtDate(r.date) + '</div><div class="text-[13px] text-muted">Counts toward the payment due ' + E.fmtDate(E.earlyTarget(card, r.date)) + "</div></div>" + amount(r.amount) + "</a></li>";
+        }).join("") + "</ul>";
+      }
+      h += "</section>";
     }
     h += '<form data-action="card-save" class="mt-8 space-y-5" novalidate>' + (card ? '<h2 class="section-title">Card details</h2>' : "") +
       '<div><label class="label" for="card-name">Name</label><input class="field" id="card-name" name="name" value="' + esc(form.name) + '" maxlength="80" autocomplete="off" placeholder="Visa">' + fieldError(errors, "name") + "</div>" +
@@ -442,10 +462,10 @@
       '<p class="hint mt-1.5">Used when you choose a set amount, and as the starting estimate for a card with no statements yet.</p>' + fieldError(errors, "fixed") + "</div>" +
       '<button class="btn-primary w-full">' + (card ? "Save changes" : "Add card") + "</button></form>";
     if (card) {
-      var past = E.cardStatements(rows, card).slice(-6).reverse();
+      var past = E.cardStatements(rows, card).slice(-6).reverse(), cardPaidOff = E.statementReductions(rows);
       if (past.length) {
         h += '<section class="mt-9"><h2 class="section-title">Statements entered</h2><ul class="panel mt-3 divide-y divide-rule">' + past.map(function (r) {
-          return '<li><a href="#transactions" data-edit="' + esc(r.id) + '" class="row-link"><div class="min-w-0 flex-1"><div class="font-medium">Due ' + E.fmtDate(r.date) + (r.estimate === E.ASSUMED ? '<span class="tag">estimate</span>' : "") + "</div></div>" + amount(r.amount) + "</a></li>";
+          return '<li><a href="#transactions" data-edit="' + esc(r.id) + '" class="row-link"><div class="min-w-0 flex-1"><div class="font-medium">Due ' + E.fmtDate(r.date) + (r.estimate === E.ASSUMED ? '<span class="tag">estimate</span>' : "") + "</div>" + (cardPaidOff[r.id] ? '<div class="text-[13px] text-muted">' + E.money(cardPaidOff[r.id]) + " of it paid early</div>" : "") + "</div>" + amount(r.amount) + "</a></li>";
         }).join("") + "</ul></section>";
       }
       h += '<div class="mt-8 grid grid-cols-2 gap-3 border-t border-rule pt-6">' +
@@ -585,10 +605,11 @@
       '<span class="text-sm font-semibold text-ledger group-open:hidden">Show ' + settled.length + "</span>" +
       '<span class="hidden text-sm font-semibold text-ledger group-open:inline">Hide</span></summary>';
     if (settled.length) {
+      var histPaidOff = E.statementReductions(rows);
       h += '<ul class="panel mt-3 divide-y divide-rule">' + settled.map(function (r) {
         return '<li class="flex items-center gap-3 px-4 py-3 ' + (E.isActive(r) ? "" : "opacity-50") + '"><div class="min-w-0 flex-1">' +
           '<div class="truncate font-medium">' + esc(r.description) + "</div>" +
-          '<div class="flex items-center gap-1.5 text-[13px] text-muted">' + dot(r.category) + C[r.category] + ", " + E.fmtDate(r.date) + (r.estimate === E.ASSUMED ? '<span class="tag">estimate</span>' : "") + "</div></div>" + amount(r.amount) + "</li>";
+          '<div class="flex items-center gap-1.5 text-[13px] text-muted">' + dot(r.category) + C[r.category] + ", " + E.fmtDate(r.date) + (r.estimate === E.ASSUMED ? '<span class="tag">estimate</span>' : "") + (histPaidOff[r.id] ? ", " + E.money(histPaidOff[r.id]) + " paid early" : "") + "</div></div>" + amount(r.amount + (histPaidOff[r.id] || 0)) + "</li>";
       }).join("") + "</ul>";
     } else {
       h += '<p class="panel mt-3 px-4 py-5 hint">Nothing settled yet.</p>';
@@ -624,6 +645,35 @@
       h += '<dl class="mt-5 grid grid-cols-2 divide-x divide-rule rounded-2xl bg-surface ring-1 ring-rule">' +
         '<div class="px-4 py-3"><dt class="text-[13px] text-muted">Assets</dt><dd class="mt-0.5 text-lg font-semibold">' + E.money(now.assets) + "</dd></div>" +
         '<div class="px-4 py-3"><dt class="text-[13px] text-muted">Debts</dt><dd class="mt-0.5 text-lg font-semibold ' + (now.debts > 0 ? "text-debit" : "") + '">' + E.money(now.debts) + "</dd></div></dl></section>";
+      if (snaps.length > 1) {
+        h += '<section class="mt-9"><h2 class="section-title">Growth per year</h2>' +
+          '<p class="hint mt-1">How fast your net worth has been growing over each stretch, as a yearly rate. Each is measured up to your latest entry, ' + E.fmtDate(now.date) + ".</p>" +
+          '<dl class="mt-3 grid divide-y divide-rule rounded-2xl bg-surface ring-1 ring-rule sm:grid-cols-3 sm:divide-x sm:divide-y-0">' +
+          E.GROWTH_MONTHS.map(function (m) {
+            var g = E.growth(snapsAsc, m), body;
+            if (g.since === null) {
+              body = '<dd class="mt-0.5 text-lg font-semibold text-muted">Not yet</dd><dd class="text-[13px] text-muted">Needs an entry from around ' + E.fmtDate(g.wanted) + " or earlier</dd>";
+            } else {
+              body = '<dd class="mt-0.5 text-lg font-semibold ' + (g.change < 0 ? "text-debit" : g.change > 0 ? "text-gain" : "") + '">' +
+                (g.percent !== null ? E.percentText(g.percent) + " a year" : E.money(g.change, true)) + "</dd>" +
+                '<dd class="text-[13px] text-muted">' + (g.percent !== null ? E.money(g.change, true) + " since " + E.fmtDate(g.since)
+                  : "Since " + E.fmtDate(g.since) + ". No yearly rate while net worth is zero or below.") + "</dd>";
+            }
+            return '<div class="px-4 py-3"><dt class="text-[13px] text-muted">' + m + " months</dt>" + body + "</div>";
+          }).join("") + "</dl></section>";
+        var cc = E.buildChangeChart(E.changes(snapsAsc));
+        h += '<section class="mt-9"><h2 class="section-title">Change at each entry</h2>' +
+          '<p class="hint mt-1">How much your net worth rose or fell from one entry to the next. ' + (cc.total > cc.shown ? "Showing the latest " + cc.shown + " of " + cc.total + ". " : "") + "Choose a bar to see that entry.</p>" +
+          '<div class="mt-4 flex gap-2"><div class="-my-1.5 flex h-44 shrink-0 flex-col justify-between text-right text-[11px] text-muted" aria-hidden="true">' +
+          cc.yLabels.map(function (l) { return "<span>" + l + "</span>"; }).join("") + '</div><div class="min-w-0 flex-1">' +
+          '<svg viewBox="0 0 1000 300" preserveAspectRatio="none" class="h-44 w-full overflow-visible" role="img" aria-label="Change in net worth at each entry from ' + cc.first + " to " + cc.last + '">' +
+          cc.grid.map(function (gy) { return '<line x1="0" x2="1000" y1="' + gy + '" y2="' + gy + '" class="stroke-rule" stroke-width="1" vector-effect="non-scaling-stroke"/>'; }).join("") +
+          cc.bars.map(function (b) {
+            return '<a href="#net-worth" data-entry="' + b.date + '"><title>' + esc(b.title) + '</title><rect x="' + b.x + '" y="' + b.y + '" width="' + b.w + '" height="' + b.h + '" class="' + (b.up ? "fill-gain" : "fill-debit") + ' hover:opacity-70"/></a>';
+          }).join("") +
+          '<line x1="0" x2="1000" y1="' + cc.zero + '" y2="' + cc.zero + '" class="stroke-muted" stroke-width="1" vector-effect="non-scaling-stroke"/></svg>' +
+          '<div class="mt-2 flex justify-between text-[11px] text-muted" aria-hidden="true"><span>' + cc.first + "</span><span>" + cc.last + "</span></div></div></div></section>";
+      }
     } else {
       h += '<section><h1 class="text-3xl font-bold tracking-tight">Track your net worth</h1>' +
         '<p class="hint mt-2 text-base">Add each account once: savings, retirement, brokerage, credit cards, loans. Then record their balances whenever you check them, and this page charts the total over time.</p></section>';
@@ -668,12 +718,13 @@
       '<button class="btn-quiet w-full">Add account</button></form></section>';
 
     if (snaps.length) {
-      h += '<section class="mt-9"><h2 class="section-title">Snapshots</h2><ul class="panel mt-3 divide-y divide-rule">' +
+      h += '<section class="mt-9"><h2 class="section-title">Snapshots</h2>' +
+        '<p class="hint mt-1">Every date you recorded balances. Choose one to see what each account stood at.</p><ul class="panel mt-3 divide-y divide-rule">' +
         snaps.map(function (s, i) {
-          return '<li class="flex items-center gap-3 px-4 py-3"><div class="min-w-0 flex-1">' +
+          return '<li class="flex items-center gap-3 pr-4"><a href="#net-worth" data-entry="' + s.date + '" class="row-link min-w-0 flex-1"><div class="min-w-0 flex-1">' +
             '<div class="font-medium">' + E.fmtDate(s.date) + "</div>" +
             '<div class="text-[13px] text-muted">' + (i < snaps.length - 1 ? E.money(s.net - snaps[i + 1].net, true) : "First snapshot") + "</div></div>" +
-            '<div class="text-right font-semibold ' + (s.net < 0 ? "text-debit" : "") + '">' + E.money(s.net) + "</div>" +
+            '<div class="text-right font-semibold ' + (s.net < 0 ? "text-debit" : "") + '">' + E.money(s.net) + "</div></a>" +
             '<form data-action="nw-delete-date" data-day="' + s.date + '" data-confirm="Remove every balance recorded on ' + E.fmtDate(s.date) + '?">' +
             '<button class="-mr-2 flex h-11 w-11 items-center justify-center text-muted hover:text-debit" aria-label="Remove balances from ' + E.fmtDate(s.date) + '">' +
             '<svg viewBox="0 0 24 24" class="h-5 w-5" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" aria-hidden="true"><path d="M6 6l12 12M18 6L6 18"/></svg></button></form></li>';
@@ -700,8 +751,43 @@
       '<label class="flex items-start gap-3"><input type="checkbox" name="status" value="hidden" class="mt-1 h-5 w-5 accent-[rgb(var(--ledger))]"' + (E.accountActive(account) ? "" : " checked") + ">" +
       '<span><span class="font-medium">Hide from Record balances</span><span class="hint block">For accounts you\'ve closed. Its last balance still counts, so record 0 first if it\'s gone.</span></span></label>' +
       '<button class="btn-primary w-full">Save changes</button></form>' +
+      (function () {
+        var history = E.accountHistory(state.book, account.name);
+        if (!history.length) return "";
+        return '<section class="mt-9"><h2 class="section-title">Balance history</h2><ul class="panel mt-3 divide-y divide-rule">' + history.map(function (x) {
+          return '<li><a href="#net-worth" data-entry="' + x.value.date + '" class="row-link"><div class="min-w-0 flex-1"><div class="font-medium">' + E.fmtDate(x.value.date) + "</div>" +
+            '<div class="text-[13px] text-muted">' + (x.change === null ? "First balance" : E.money(x.change, true)) + '</div></div><div class="font-semibold">' + E.money(x.value.amount) + "</div></a></li>";
+        }).join("") + "</ul></section>";
+      })() +
       '<form data-action="nw-delete-account" class="mt-8 border-t border-rule pt-6" data-confirm="Delete ' + esc(account.name) + ' and every balance recorded for it? This can\'t be undone.">' +
       '<button class="btn-danger w-full">Delete account and its history</button></form>';
+  }
+
+  function pageEntry(v) {
+    var book = state.book, snaps = E.series(book), index = -1;
+    snaps.forEach(function (s, i) { if (s.date === v.day) index = i; });
+    if (index < 0) return pageNetworth({});
+    var snap = snaps[index], before = index ? snaps[index - 1] : null, after = index + 1 < snaps.length ? snaps[index + 1] : null;
+    var held = E.holdings(book, snap.date);
+    function group(title, kind, total) {
+      var items = held.filter(function (x) { return x.account.kind === kind; });
+      return '<section class="mt-9"><div class="flex items-baseline justify-between"><h2 class="section-title">' + title + "</h2>" +
+        '<span class="font-semibold ' + (kind === "debt" && total > 0 ? "text-debit" : "") + '">' + E.money(total) + "</span></div>" +
+        (items.length ? '<ul class="panel mt-3 divide-y divide-rule">' + items.map(function (x) {
+          return '<li><a href="#net-worth" data-account="' + esc(x.account.name) + '" class="row-link"><div class="min-w-0 flex-1"><div class="truncate font-medium">' + esc(x.account.name) + "</div>" +
+            '<div class="text-[13px] text-muted">' + (x.previous === null ? "First balance" : x.change === 0 ? "No change" : E.money(x.change, true)) +
+            (x.recorded !== snap.date ? ", carried from " + E.fmtDate(x.recorded) : "") + '</div></div><div class="font-semibold">' + E.money(x.amount) + "</div></a></li>";
+        }).join("") + "</ul>" : '<p class="panel mt-3 px-4 py-4 hint">None recorded by this date.</p>') + "</section>";
+    }
+    return '<a href="#net-worth" data-go="networth" class="text-sm font-semibold text-ledger">Back to net worth</a>' +
+      '<p class="mt-3 text-sm font-medium text-muted">Net worth on ' + E.fmtDate(snap.date) + "</p>" +
+      '<p class="mt-1 text-[44px] font-bold leading-none tracking-[-0.03em] sm:text-6xl ' + (snap.net < 0 ? "text-debit" : "") + '">' + E.money(snap.net) + "</p>" +
+      '<p class="mt-2 text-sm text-muted">' + (before ? E.money(snap.net - before.net, true) + " since " + E.fmtDate(before.date) : "Your first snapshot") + "</p>" +
+      '<div class="mt-5 grid grid-cols-2 gap-3">' +
+      (before ? '<a href="#net-worth" data-entry="' + before.date + '" class="btn-quiet">Earlier: ' + E.fmtDate(before.date, false) + "</a>" : "<span></span>") +
+      (after ? '<a href="#net-worth" data-entry="' + after.date + '" class="btn-quiet">Later: ' + E.fmtDate(after.date, false) + "</a>" : "") + "</div>" +
+      group("Assets", "asset", snap.assets) + group("Debts", "debt", snap.debts) +
+      '<p class="hint mt-6">Each account shows what it stood at on this date and the change since the entry before. An account you didn\'t update that day keeps its last balance. To correct a figure, record balances again on Net worth with this date.</p>';
   }
 
   function pageAppearance() {
@@ -738,7 +824,7 @@
     appearance: [pageAppearance, null], help: [pageHelp, null],
     login: [pageLogin, null], setup: [pageSetup, "overview"], overview: [pageOverview, "overview"],
     transactions: [pageTransactions, "transactions"], txform: [pageTxForm, "transactions"], card: [pageCard, "transactions"], pay: [pagePay, "transactions"],
-    history: [pageHistory, "history"], networth: [pageNetworth, "networth"], account: [pageAccount, "networth"]
+    history: [pageHistory, "history"], networth: [pageNetworth, "networth"], account: [pageAccount, "networth"], entry: [pageEntry, "networth"]
   };
 
   function render() {
@@ -981,7 +1067,8 @@
       if (card) {
         // Statements already entered stay as ordinary one-time transactions.
         state.rows = state.rows.filter(function (r) { return r !== card; });
-        state.rows.forEach(function (r) { if (r.card === card.id) r.card = ""; });
+        // Early payments become ordinary one-time transactions too.
+        state.rows.forEach(function (r) { if (r.card === card.id) { r.card = ""; if (r.estimate === E.EARLY) r.estimate = ""; } });
         flash("Deleted " + card.description + ".");
       }
       go({ name: "transactions" });
@@ -997,6 +1084,21 @@
       state.rows.push(row);
       flash("Saved the " + card.description + " statement: " + E.money(cents) + " due " + E.fmtDate(due) + ".");
       go({ name: "transactions" });
+    },
+    early: function (form) {
+      var card = findCard(state.view.cardId);
+      if (!card) return go({ name: "transactions" });
+      var f = { amount: val(form, "amount"), date: val(form, "date") }, cents = E.parseMoney(f.amount), day = E.parseISO(f.date), error = "";
+      if (cents === null || cents <= 0) error = "Enter the amount you paid, like 300.00.";
+      else if (day === null || day < E.D(2000, 1, 1) || day > E.D(2200, 1, 1)) error = "Pick the date the payment leaves your account.";
+      if (error) return go({ name: "card", cardId: card.id, early: f, errors: { early: error } });
+      var row = E.Row(E.newId(), "onetime", day, card.description + " early payment", "creditcard", -cents);
+      row.card = card.id; row.estimate = E.EARLY;
+      state.rows.push(row);
+      var target = E.paymentOn(state.rows, card, E.earlyTarget(card, day));
+      flash("Saved the early payment. It comes off the " + card.description + " payment due " + E.fmtDate(target.due) + "." +
+            (target.amount !== null ? " " + E.money(target.amount) + " is left for that date." : ""));
+      go({ name: "card", cardId: card.id });
     },
     appearance: function (form) {
       var theme = form.querySelector('input[name="theme"]:checked'), mode = form.querySelector('input[name="mode"]:checked');
@@ -1035,7 +1137,9 @@
       var x = read.values;
       if (row) {
         row.description = x.description; row.category = x.category; row.date = x.date; row.amount = x.amount; row.frequency = x.frequency;
-        row.estimate = "";      // saving an assumed estimate means you've corrected it
+        // Saving an assumed estimate means you've corrected it. An early payment
+        // stays one while it is still money out to its card.
+        row.estimate = row.estimate === E.EARLY && x.amount < 0 ? E.EARLY : "";
         flash("Saved " + x.description + ".");
       } else {
         state.rows.push(E.Row(E.newId(), kind, x.date, x.description, x.category, x.amount, x.frequency));
@@ -1180,6 +1284,7 @@
       }
       return go({ name: "overview" });
     }
+    if (a.hasAttribute("data-entry")) { e.preventDefault(); return go({ name: "entry", day: Number(a.getAttribute("data-entry")) }); }
     if (a.hasAttribute("data-account")) { e.preventDefault(); return go({ name: "account", accountName: a.getAttribute("data-account") }); }
     if (a.hasAttribute("data-download")) {
       e.preventDefault();

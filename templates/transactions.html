@@ -48,8 +48,7 @@
           <div class="flex items-center gap-1.5 text-[13px] text-muted">{{ category_dot('creditcard') }}Closes the {{ ordinal(card.close_day) }}, due the {{ ordinal(card.due_day) }}{% if not card.active %}, paused{% endif %}</div>
         </div>
         <div class="text-right">
-          {% if nxt.entered %}{{ amount(nxt.entered.amount) }}<div class="text-[12px] text-muted">{{ fmt_date(nxt.due, year=False) }}, entered</div>
-          {% elif nxt.estimate %}{{ amount(-nxt.estimate.amount) }}<div class="text-[12px] text-muted">{{ fmt_date(nxt.due, year=False) }}, estimate</div>
+          {% if nxt.amount is not none %}{{ amount(-nxt.amount) }}<div class="text-[12px] text-muted">{{ fmt_date(nxt.due, year=False) }}, {{ 'entered' if nxt.entered else 'estimate' }}{% if nxt.early %}, {{ money(nxt.early) }} paid early{% endif %}</div>
           {% else %}<span class="text-[13px] text-muted">No estimate yet</span>{% endif %}
         </div>
       </a>
@@ -74,9 +73,9 @@
       <a href="{{ url_for('edit_transaction', row_id=r.id) }}" class="row-link {{ 'opacity-50' if not r.active }}">
         <div class="min-w-0 flex-1">
           <div class="truncate font-medium">{{ r.description }}</div>
-          <div class="flex items-center gap-1.5 text-[13px] text-muted">{{ category_dot(r.category) }}{{ CATEGORIES[r.category] }}, {{ fmt_date(r.date) }}{% if not r.active %}, paused{% endif %}{% if r.estimate == 'assumed' %}<span class="tag">estimate</span>{% endif %}</div>
+          <div class="flex items-center gap-1.5 text-[13px] text-muted">{{ category_dot(r.category) }}{{ CATEGORIES[r.category] }}, {{ fmt_date(r.date) }}{% if not r.active %}, paused{% endif %}{% if r.estimate == 'assumed' %}<span class="tag">estimate</span>{% endif %}{% if paid_off.get(r.id) %}, {{ money(paid_off[r.id]) }} paid early{% endif %}</div>
         </div>
-        {{ amount(r.amount) }}
+        {{ amount(r.amount + paid_off.get(r.id, 0)) }}
       </a>
     </li>
     {% endfor %}

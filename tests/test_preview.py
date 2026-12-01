@@ -76,7 +76,7 @@ def python_side(today, rows, book):
         out["horizons"][key] = {
             "origin": p.origin.isoformat(), "end": p.end.isoformat(), "origin_balance": c(p.origin_balance),
             "end_balance": c(p.end_balance), "low": [p.low.date.isoformat(), c(p.low.balance)],
-            "points": [[q.date.isoformat(), c(q.balance), [[e.description, e.category, c(e.amount), e.recurring, e.estimated] for e in q.events]] for q in p.points],
+            "points": [[q.date.isoformat(), c(q.balance), [[e.description, e.category, c(e.amount), e.recurring, e.estimated, c(e.early)] for e in q.events]] for q in p.points],
             "chart": {k: v for k, v in webapp.build_chart(pts, p.origin, p.end, "step").items() if k not in ("mode", "ghost_line")},
         }
     flow, net = core.cash_flow(planned, today)
@@ -89,7 +89,9 @@ def python_side(today, rows, book):
         out["cards"].append([card.id, card.description, card.close_day, card.due_day, card.estimate, c(card.amount),
                              n.due.isoformat(), n.close.isoformat(), c(n.entered.amount) if n.entered else None,
                              [c(n.estimate.amount), n.estimate.basis, n.estimate.count] if n.estimate else None,
-                             [d.isoformat() for d in core.open_due_dates(rows, card, today)]])
+                             [d.isoformat() for d in core.open_due_dates(rows, card, today)],
+                             c(n.early), c(n.amount)])
+    out["paid_off"] = {k: c(v) for k, v in sorted(core.statement_reductions(rows).items())}
     out["pending"] = [[p.card.id, p.due.isoformat(), p.close.isoformat()] for p in core.pending_statements(rows, today)]
     out["pays"] = []
     for pay in core.pays(rows):
@@ -120,6 +122,15 @@ def python_side(today, rows, book):
     out["ledger_csv"] = core.to_csv_text(rows)
     snaps = nw.series(book)
     out["series"] = [[s.date.isoformat(), c(s.assets), c(s.debts), c(s.net)] for s in snaps]
+    out["growth"] = [g and [g.months, g.wanted.isoformat(), g.since.isoformat() if g.since else None, g.days, c(g.change), g.percent,
+                            None if g.percent is None else webapp.percent(g.percent)] for g in (nw.growth(snaps, m) for m in nw.GROWTH_MONTHS)]
+    cc = webapp.build_change_chart(nw.changes(snaps))
+    out["change_chart"] = cc and {**{k: v for k, v in cc.items() if k != "bars"},
+                                  "bars": [[b["x"], b["w"], b["y"], b["h"], b["up"], b["day"], b["title"]] for b in cc["bars"]]}
+    out["holdings"] = [[[h.account.name, h.account.kind, c(h.amount), h.recorded.isoformat(), c(h.previous), c(h.change)]
+                        for h in nw.holdings(book, s.date)] for s in snaps]
+    out["account_history"] = [[a.name, [[v.date.isoformat(), c(v.amount), c(ch)] for v, ch in nw.account_history(book, a.name)]]
+                              for a in book.accounts]
     out["latest"] = {k: [v.date.isoformat(), c(v.amount)] for k, v in sorted(nw.latest_values(book).items())}
     pts = [(s.date, s.net, "" if i == 0 else f"{webapp.money(s.net - snaps[i - 1].net, signed=True)} from previous") for i, s in enumerate(snaps)]
     end = max(snaps[-1].date, snaps[0].date + timedelta(days=1))

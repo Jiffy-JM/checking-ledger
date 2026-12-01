@@ -75,6 +75,12 @@ def money_short(value: float) -> str:
     return f"{sign}${value:,.0f}"
 
 
+def percent(value: float) -> str:
+    """12.4 -> '+12.4%', -3.0 -> '−3.0%'."""
+    text = f"{abs(value):,.1f}%"
+    return "\u2212" + text if value < 0 else "+" + text if value > 0 else text
+
+
 def ordinal(n: int) -> str:
     if 11 <= n % 100 <= 13:
         return f"{n}th"
@@ -182,6 +188,37 @@ def build_chart(points, start: date, end: date, mode: str = "step", ghost=None) 
         "low_index": lowest,
         "origin": start.isoformat(),
         "span": span_days,
+    }
+
+
+def build_change_chart(changes) -> dict | None:
+    """Bars for the change in net worth at each entry, in a 1000x300 SVG box.
+    ``changes`` is [(snapshot, change)], oldest first; the latest ones are drawn."""
+    shown = changes[-nw.CHART_ENTRIES:]
+    if not shown:
+        return None
+    values = [float(c) for _, c in shown]
+    ticks = nice_ticks(min(values + [0.0]), max(values + [0.0]))
+    y_min, y_max = ticks[0], ticks[-1]
+
+    def y(value):
+        return (1 - (value - y_min) / (y_max - y_min)) * 300
+
+    slot, zero = 1000 / len(shown), y(0.0)
+    bars = []
+    for i, (snap, change) in enumerate(shown):
+        top = y(float(change))
+        bars.append({
+            "x": round(i * slot + slot * 0.15, 3), "w": round(slot * 0.7, 3),
+            "y": round(min(top, zero), 3), "h": round(max(abs(top - zero), 1.5), 3),
+            "up": change >= 0, "day": snap.date.isoformat(),
+            "title": f"{fmt_date(snap.date)}: {money(change, signed=True)}",
+        })
+    return {
+        "bars": bars, "zero": round(zero, 1), "grid": [round(y(t), 1) for t in ticks],
+        "y_labels": [money_short(t) for t in reversed(ticks)],
+        "first": fmt_date(shown[0][0].date), "last": fmt_date(shown[-1][0].date),
+        "shown": len(shown), "total": len(changes),
     }
 
 
@@ -325,7 +362,7 @@ def create_app(data_dir: str | None = None, password: str | None = None, today=N
             "csrf_token": csrf_token, "money": money, "fmt_date": fmt_date,
             "CATEGORIES": core.CATEGORIES, "FREQUENCIES": core.FREQUENCIES, "KINDS": nw.KINDS,
             "auth_enabled": bool(password), "asset_v": asset_version, "fmt_moment": fmt_moment,
-            "ESTIMATES": core.ESTIMATES, "ordinal": ordinal, "plain": core.plain,
+            "ESTIMATES": core.ESTIMATES, "ordinal": ordinal, "percent": percent, "plain": core.plain,
         }
 
     @app.errorhandler(400)
@@ -476,6 +513,7 @@ def create_app(data_dir: str | None = None, password: str | None = None, today=N
         by_name = lambda r: (not r.active, r.description.lower(), r.id)
         return render_template("transactions.html", active="transactions",
                                upcoming=upcoming, recurring=recurring, nexts=nexts,
+                               paid_off=core.statement_reductions(rows),
                                cards=[(c, core.next_payment(rows, c, today)) for c in sorted(core.cards(rows), key=by_name)],
                                pays=[(p, core.next_paycheck(rows, p, today)) for p in sorted(core.pays(rows), key=by_name)])
 
@@ -489,7 +527,7 @@ def create_app(data_dir: str | None = None, password: str | None = None, today=N
         _, settled = core.split_onetime(rows)
         return render_template("history.html", active="history",
                                snapshots=core.snapshot_history(rows), periods=periods,
-                               card_average=core.average_monthly(periods), settled=settled,
+                               card_average=core.average_monthly(periods), settled=settled, paid_off=core.statement_reductions(rows),
                                upload_errors=None, backup=backup_info())
 
     # ------------------------------------------------------------ what-if
@@ -550,7 +588,7 @@ def create_app(data_dir: str | None = None, password: str | None = None, today=N
         return {"description": name, "close_day": close, "due_day": due, "estimate": form["estimate"],
                 "amount": fixed}, {}, form
 
-    def card_page(card, form=None, errors=None, statement_amount="", status=200):
+    def card_page(card, form=None, errors=None, statement_amount="", status=200, early=None):
         rows, today = ledger.load(), today_fn()
         if card is not None:
             card = find_card(rows, card.id)
@@ -564,7 +602,11 @@ def create_app(data_dir: str | None = None, password: str | None = None, today=N
             context.update(
                 est=core.card_estimate(rows, card),
                 open_dues=[(d, core.close_before(card, d)) for d in core.open_due_dates(rows, card, today)],
-                past=list(reversed(core.card_statements(rows, card)[-6:])), ASSUMED=core.ASSUMED)
+                past=list(reversed(core.card_statements(rows, card)[-6:])), ASSUMED=core.ASSUMED,
+                nxt=core.next_payment(rows, card, today), paid_off=core.statement_reductions(rows),
+                early=early or {"amount": "", "date": today.isoformat()},
+                earlies=[(r, core.early_target(card, r.date))
+                         for r in reversed(core.early_payments(rows, card)[-6:])])
         return render_template("card_form.html", **context), status
 
     @app.route("/cards/new", methods=["GET", "POST"])
@@ -612,6 +654,27 @@ def create_app(data_dir: str | None = None, password: str | None = None, today=N
         flash(f"Saved the {card.description} statement: {money(amount)} due {fmt_date(due)}.", "ok")
         return redirect(url_for("transactions"))
 
+    @app.post("/cards/<card_id>/early")
+    def card_early(card_id):
+        rows = ledger.load()
+        card = find_card(rows, card_id)
+        form = {"amount": request.form.get("amount", "").strip(), "date": request.form.get("date", "").strip()}
+        amount, day = parse_money(form["amount"]), parse_day(form["date"])
+        errors = {}
+        if amount is None or amount <= 0:
+            errors["early"] = "Enter the amount you paid, like 300.00."
+        elif day is None or not date(2000, 1, 1) <= day <= date(2200, 1, 1):
+            errors["early"] = "Pick the date the payment leaves your account."
+        if errors:
+            return card_page(card, errors=errors, early=form)
+        row = core.Row(core.new_id(), "onetime", day, f"{card.description} early payment", "creditcard", -amount,
+                       card=card.id, estimate=core.EARLY)
+        target = core.payment_on(ledger.update(lambda current: current + [row]), card, core.early_target(card, day))
+        left = f" {money(target.amount)} is left for that date." if target.amount is not None else ""
+        flash(f"Saved the early payment. It comes off the {card.description} payment due "
+              f"{fmt_date(target.due)}.{left}", "ok")
+        return redirect(url_for("edit_card", card_id=card.id))
+
     @app.post("/cards/<card_id>/pause")
     def toggle_card(card_id):
         def change(rows):
@@ -629,7 +692,9 @@ def create_app(data_dir: str | None = None, password: str | None = None, today=N
         def change(rows):
             removed["card"] = find_card(rows, card_id)
             # Statements already entered stay as ordinary one-time transactions.
-            return [core.replace(r, card="") if r.card == card_id else r for r in rows if r.id != card_id]
+            # Early payments become ordinary one-time transactions too.
+            return [core.replace(r, card="", estimate="" if r.estimate == core.EARLY else r.estimate)
+                    if r.card == card_id else r for r in rows if r.id != card_id]
         ledger.update(change)
         flash(f"Deleted {removed['card'].description}.", "ok")
         return redirect(url_for("transactions"))
@@ -853,12 +918,17 @@ def create_app(data_dir: str | None = None, password: str | None = None, today=N
                 def change(rows):
                     target = find_row(rows, row_id)
                     # Saving an assumed estimate means you've corrected it: it's now a real entry.
-                    return [core.replace(r, **values, estimate="") if r is target else r for r in rows]
+                    # An early payment stays one while it is still money out to its card.
+                    keep = core.EARLY if target.estimate == core.EARLY and values["amount"] < 0 else ""
+                    return [core.replace(r, **values, estimate=keep) if r is target else r for r in rows]
                 ledger.update(change)
                 flash(f"Saved {values['description']}.", "ok")
                 return redirect(url_for("transactions"))
+        early_card = None
+        if row.estimate == core.EARLY:
+            early_card = next((c for c in core.cards(ledger.load()) if c.id == row.card), None)
         return render_template("tx_form.html", active="transactions", kind=row.type,
-                               form=form, errors=errors, row=row)
+                               form=form, errors=errors, row=row, early_card=early_card)
 
     @app.post("/transactions/<row_id>/pause")
     def toggle_transaction(row_id):
@@ -942,7 +1012,7 @@ def create_app(data_dir: str | None = None, password: str | None = None, today=N
             _, settled = core.split_onetime(current)
             return render_template("history.html", active="history",
                                    snapshots=core.snapshot_history(current), periods=periods,
-                                   card_average=core.average_monthly(periods), settled=settled,
+                                   card_average=core.average_monthly(periods), settled=settled, paid_off=core.statement_reductions(current),
                                    upload_errors=errors[:20], more_errors=max(0, len(errors) - 20),
                                    backup=backup_info()), 400
         saved = ledger.replace_all(rows)
@@ -967,6 +1037,8 @@ def create_app(data_dir: str | None = None, password: str | None = None, today=N
         accounts = sorted(book.accounts, key=lambda a: (not a.active, a.kind != "asset", a.name.lower()))
         context = dict(active="networth", book=book, snaps=list(reversed(snaps)), latest=latest,
                        chart=chart, accounts=accounts, today=today_fn(),
+                       change_chart=build_change_chart(nw.changes(snaps)),
+                       growth=[nw.growth(snaps, m) for m in nw.GROWTH_MONTHS] if len(snaps) > 1 else [],
                        account_errors={}, account_form={"name": "", "kind": "asset"},
                        upload_errors=None)
         context.update(extra)
@@ -1021,7 +1093,8 @@ def create_app(data_dir: str | None = None, password: str | None = None, today=N
 
     @app.route("/networth/accounts/<path:name>", methods=["GET", "POST"])
     def networth_account(name):
-        account = worth.load().find(name)
+        book = worth.load()
+        account = book.find(name)
         if account is None:
             abort(404)
         error = None
@@ -1035,7 +1108,8 @@ def create_app(data_dir: str | None = None, password: str | None = None, today=N
                 return redirect(url_for("networth"))
             except ValueError as exc:
                 error = str(exc)
-        return render_template("account_form.html", active="networth", account=account, error=error)
+        return render_template("account_form.html", active="networth", account=account, error=error,
+                               history=nw.account_history(book, account.name))
 
     @app.post("/networth/accounts/<path:name>/delete")
     def networth_delete_account(name):
@@ -1045,6 +1119,21 @@ def create_app(data_dir: str | None = None, password: str | None = None, today=N
             abort(404)
         flash(f"Deleted {name} and its history.", "ok")
         return redirect(url_for("networth"))
+
+    @app.get("/networth/dates/<day>")
+    def networth_entry(day):
+        book, target = worth.load(), parse_day(day)
+        snaps = nw.series(book)
+        index = next((i for i, s in enumerate(snaps) if s.date == target), None)
+        if index is None:
+            abort(404)
+        held = nw.holdings(book, target)
+        return render_template(
+            "networth_entry.html", active="networth", snap=snaps[index],
+            before=snaps[index - 1] if index else None,
+            after=snaps[index + 1] if index + 1 < len(snaps) else None,
+            assets=[h for h in held if h.account.kind == "asset"],
+            debts=[h for h in held if h.account.kind == "debt"])
 
     @app.post("/networth/dates/<day>/delete")
     def networth_delete_date(day):

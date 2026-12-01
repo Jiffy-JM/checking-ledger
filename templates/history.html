@@ -105,9 +105,9 @@
       <li class="flex items-center gap-3 px-4 py-3 {{ 'opacity-50' if not r.active }}">
         <div class="min-w-0 flex-1">
           <div class="truncate font-medium">{{ r.description }}</div>
-          <div class="flex items-center gap-1.5 text-[13px] text-muted">{{ category_dot(r.category) }}{{ CATEGORIES[r.category] }}, {{ fmt_date(r.date) }}{% if r.estimate == 'assumed' %}<span class="tag">estimate</span>{% endif %}</div>
+          <div class="flex items-center gap-1.5 text-[13px] text-muted">{{ category_dot(r.category) }}{{ CATEGORIES[r.category] }}, {{ fmt_date(r.date) }}{% if r.estimate == 'assumed' %}<span class="tag">estimate</span>{% endif %}{% if paid_off.get(r.id) %}, {{ money(paid_off[r.id]) }} paid early{% endif %}</div>
         </div>
-        {{ amount(r.amount) }}
+        {{ amount(r.amount + paid_off.get(r.id, 0)) }}
       </li>
       {% endfor %}
     </ul>

@@ -28,7 +28,7 @@ for (const key of Object.keys(E.HORIZONS)) {
   out.horizons[key] = {
     origin: E.iso(p.origin), end: E.iso(p.end), origin_balance: c(p.originBalance), end_balance: c(p.endBalance),
     low: [E.iso(p.low.date), c(p.low.balance)],
-    points: p.points.map((q) => [E.iso(q.date), c(q.balance), q.events.map((e) => [e.description, e.category, c(e.amount), e.recurring, e.estimated])]),
+    points: p.points.map((q) => [E.iso(q.date), c(q.balance), q.events.map((e) => [e.description, e.category, c(e.amount), e.recurring, e.estimated, c(e.early)])]),
     chart: { line: ch.line, area: ch.area, grid: ch.grid, zero: ch.zero, y_labels: ch.yLabels, x_labels: ch.xLabels, points: ch.points, low_index: ch.lowIndex, origin: ch.origin, span: ch.span },
   };
 }
@@ -40,8 +40,10 @@ out.cards = E.cards(R).map((card) => {
   const n = E.nextPayment(R, card, today);
   return [card.id, card.description, card.closeDay, card.dueDay, card.estimate, c(card.amount), E.iso(n.due), E.iso(n.close),
           n.entered ? c(n.entered.amount) : null, n.estimate ? [c(n.estimate.cents), n.estimate.basis, n.estimate.count] : null,
-          E.openDueDates(R, card, today).map(E.iso)];
+          E.openDueDates(R, card, today).map(E.iso), c(n.early), c(n.amount)];
 });
+out.paid_off = {};
+Object.entries(E.statementReductions(R)).forEach(([k, v]) => { out.paid_off[k] = c(v); });
 out.pending = E.pendingStatements(R, today).map((p) => [p.card.id, E.iso(p.due), E.iso(p.close)]);
 out.pays = E.pays(R).map((pay) => {
   const est = E.payEstimate(R, pay), n = E.nextPaycheck(R, pay, today);
@@ -73,6 +75,11 @@ out.nexts = {}; R.filter((r) => r.type === "recurring").forEach((r) => { const n
 out.ledger_csv = E.toCsvText(R);
 const snaps = E.series(B);
 out.series = snaps.map((x) => [E.iso(x.date), c(x.assets), c(x.debts), c(x.net)]);
+out.growth = E.GROWTH_MONTHS.map((m) => { const g = E.growth(snaps, m); return g && [g.months, E.iso(g.wanted), g.since === null ? null : E.iso(g.since), g.days, c(g.change), g.percent, g.percent === null ? null : E.percentText(g.percent)]; });
+const cc = E.buildChangeChart(E.changes(snaps));
+out.change_chart = cc && { bars: cc.bars.map((b) => [b.x, b.w, b.y, b.h, b.up, b.day, b.title]), zero: cc.zero, grid: cc.grid, y_labels: cc.yLabels, first: cc.first, last: cc.last, shown: cc.shown, total: cc.total };
+out.holdings = snaps.map((x) => E.holdings(B, x.date).map((h) => [h.account.name, h.account.kind, c(h.amount), E.iso(h.recorded), c(h.previous), c(h.change)]));
+out.account_history = B.accounts.map((a) => [a.name, E.accountHistory(B, a.name).map((x) => [E.iso(x.value.date), c(x.value.amount), c(x.change)])]);
 const lv = E.latestValues(B); out.latest = {}; Object.keys(lv).sort().forEach((k) => { out.latest[k] = [E.iso(lv[k].date), c(lv[k].amount)]; });
 const npts = snaps.map((x, i) => ({ date: x.date, cents: x.net, label: i === 0 ? "" : E.money(x.net - snaps[i - 1].net, true) + " from previous" }));
 const nch = E.buildChart(npts, snaps[0].date, Math.max(snaps[snaps.length - 1].date, snaps[0].date + 1), "line");

@@ -25,6 +25,24 @@
   </label>
   <button class="btn-primary w-full">Save changes</button>
 </form>
+{% if history %}
+<section class="mt-9">
+  <h2 class="section-title">Balance history</h2>
+  <ul class="panel mt-3 divide-y divide-rule">
+    {% for v, change in history %}
+    <li>
+      <a href="{{ url_for('networth_entry', day=v.date.isoformat()) }}" class="row-link">
+        <div class="min-w-0 flex-1">
+          <div class="font-medium">{{ fmt_date(v.date) }}</div>
+          <div class="text-[13px] text-muted">{% if change is none %}First balance{% else %}{{ money(change, signed=True) }}{% endif %}</div>
+        </div>
+        <div class="font-semibold">{{ money(v.amount) }}</div>
+      </a>
+    </li>
+    {% endfor %}
+  </ul>
+</section>
+{% endif %}
 <form method="post" action="{{ url_for('networth_delete_account', name=account.name) }}" class="mt-8 border-t border-rule pt-6" data-confirm="Delete {{ account.name }} and every balance recorded for it? This can't be undone.">
   {{ csrf() }}
   <button class="btn-danger w-full">Delete account and its history</button>

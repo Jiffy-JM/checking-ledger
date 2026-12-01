@@ -242,7 +242,7 @@ Both files live in `data/`.
 | status      | `active` or `paused` |
 | card        | on a one-time row: the id of the card this statement is for |
 | close_day, due_day | on a card row: the days of the month its statement closes and payment is due |
-| estimate    | on a card row: `average` (recent statements) or `fixed` (the row's amount); on a one-time row: `assumed` if it was an estimate saved by a balance update |
+| estimate    | on a card row: `average` (recent statements) or `fixed` (the row's amount); on a one-time row: `assumed` if it was an estimate saved by a balance update, or `early` for an early payment toward the card named in `card` |
 | pay         | on a one-time row: the id of the hourly pay this paycheck is for |
 | hours, rate, percent | on a pay row: hours in a usual week, hourly rate, and starting take-home percent; `hours` on a paycheck row is the hours worked |
 
@@ -255,6 +255,12 @@ unchanged.
 **networth.csv**: rows with type `account` (name, and kind `asset` or
 `debt`) and rows with type `value` (date, account name, amount). Debts are
 entered as the amount owed.
+
+The Net worth page works everything else out from those rows each time it
+loads, and saves none of it: the change at each entry, growth per year over
+about 3, 6 and 12 months (`(latest / earlier) ^ (365 / days) - 1`, measured
+from the entry closest to that many months before your latest), and what
+every account stood at on any past date.
 
 ### Editing in Numbers or Excel
 
@@ -301,6 +307,15 @@ for. When you update your balance, the estimates dated before it are saved
 as ordinary rows marked `assumed`. That freezes history: later changes to an
 average can't alter past figures. Saved estimates are left out of future
 averages.
+
+**Paying a card early.** Open the card and use "Pay early" to record money
+you sent ahead of the due date. It leaves your balance on the date you paid,
+and the same amount comes off the card payment it counts toward: every early
+payment since the previous due date for an estimate, or only those made
+after the statement closed once you've entered the statement (earlier ones
+are already inside the balance the bank printed). A payment never goes below
+zero and nothing carries to the next month. In the file these are one-time
+rows marked `early`.
 
 **What if** on Overview tries a one-off amount without saving it. The chart
 redraws with a dashed line showing the projection without it. "Keep it"

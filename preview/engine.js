@@ -10,6 +10,7 @@ var Engine = (function () {
   var PAY_WEEKS = { weekly: [1, 1], biweekly: [2, 1], monthly: [52, 12] };
   var PAY_SPAN = { weekly: 7, biweekly: 14, monthly: 31 };   // days in one pay period, at most
   var ASSUMED = "assumed";   // a one-time row that was an estimate when its balance period closed
+  var EARLY = "early";       // a one-time row that pays part of a card ahead of its due date
   var ESTIMATES = { average: "Recent statements", fixed: "A set amount" };
   var CATEGORIES = { income: "Income", bill: "Bill", creditcard: "Credit card", transfer: "Transfer", investment: "Investment" };
   var FREQUENCIES = { weekly: "Weekly", biweekly: "Every 2 weeks", monthly: "Monthly", annually: "Yearly" };
@@ -242,7 +243,9 @@ var Engine = (function () {
       catch (e) { if (strict) throw e; }
     }
     row.card = cleanId(raw.card); row.pay = cleanId(raw.pay);
-    row.estimate = String(get(raw, "estimate")).trim().toLowerCase() === ASSUMED ? ASSUMED : "";
+    var mark = String(get(raw, "estimate")).trim().toLowerCase();
+    // An early payment only means something on a card, and is money out.
+    row.estimate = mark === ASSUMED || (mark === EARLY && row.card && amount < 0) ? mark : "";
     return row;
   }
   function cleanId(text) {
@@ -376,17 +379,19 @@ var Engine = (function () {
   // ----------------------------------------------------------------- events
   function eventsIn(rows, start, end) {
     if (end < start) return [];
-    var out = [];
+    var out = [], paidEarly = statementReductions(rows);
     rows.forEach(function (r) {
       if (!isActive(r)) return;
       if (r.type === "recurring") {
         occurrences(r, start, end).forEach(function (day) {
           out.push({ date: day, description: r.description, category: r.category, amount: r.amount, rowId: r.id, recurring: true,
-                     estimated: false, whatIf: false });
+                     estimated: false, whatIf: false, early: 0 });
         });
       } else if (r.type === "onetime" && start <= r.date && r.date <= end) {
-        out.push({ date: r.date, description: r.description, category: r.category, amount: r.amount, rowId: r.id, recurring: false,
-                   estimated: !!r.estimated, whatIf: !!r.whatIf });
+        // A statement you entered, less anything paid early after it closed.
+        var off = r.estimated ? (r.early || 0) : (paidEarly[r.id] || 0);
+        out.push({ date: r.date, description: r.description, category: r.category, amount: r.estimated ? r.amount : r.amount + off,
+                   rowId: r.id, recurring: false, estimated: !!r.estimated, whatIf: !!r.whatIf, early: off });
       }
     });
     out.sort(function (a, b) {
@@ -477,8 +482,42 @@ var Engine = (function () {
   }
   // The payments recorded for a card (entered or assumed), oldest first.
   function cardStatements(rows, card) {
-    return rows.filter(function (r) { return r.type === "onetime" && r.card === card.id && !r.estimated; })
+    return rows.filter(function (r) { return r.type === "onetime" && r.card === card.id && !r.estimated && r.estimate !== EARLY; })
                .sort(function (a, b) { return cmp(a.date, b.date); });
+  }
+  // An early payment is a one-time row marked "early": money sent to the card
+  // ahead of a due date. It leaves the account on its own date, and the same
+  // amount comes off the card payment it counts toward: for a statement you
+  // entered, early payments dated after it closed, through its due date; for
+  // an estimate, those dated after the previous due date, through this one.
+  // A card payment never goes below zero, and nothing is carried over.
+  function earlyPayments(rows, card) {
+    return rows.filter(function (r) { return r.type === "onetime" && r.card === card.id && r.estimate === EARLY && isActive(r) && !r.estimated; })
+               .sort(function (a, b) { return cmp(a.date, b.date); });
+  }
+  function paidBetween(earlies, after, through) {
+    return earlies.reduce(function (n, r) { return after < r.date && r.date <= through ? n - r.amount : n; }, 0);
+  }
+  function previousDue(card, due) {
+    var p = parts(due), q = parts(addMonths(D(p.y, p.m, 1), -1));
+    return clampDay(q.y, q.m, card.dueDay);
+  }
+  // {statement row id: cents of it paid early}, for statements you entered.
+  function statementReductions(rows) {
+    var out = {};
+    if (!rows.some(function (r) { return r.type === "onetime" && r.estimate === EARLY; })) return out;
+    cards(rows).forEach(function (card) {
+      var earlies = earlyPayments(rows, card);
+      if (!earlies.length) return;
+      var taken = coveredDues(cardStatements(rows, card), card);
+      Object.keys(taken).forEach(function (key) {
+        var due = Number(key), r = taken[key];
+        if (r.estimate === ASSUMED || r.amount >= 0) return;
+        var paid = paidBetween(earlies, closeBefore(card, due), due);
+        if (paid > 0) out[r.id] = Math.min(paid, -r.amount);
+      });
+    });
+    return out;
   }
   // The candidate date closest to `day` (the earlier one on a tie), or null.
   function nearest(day, candidates) {
@@ -502,9 +541,20 @@ var Engine = (function () {
   function cardEstimate(rows, card) {
     var fixed = card.amount > 0 ? { cents: card.amount, basis: "fixed", count: 0 } : null;
     if (card.estimate === "fixed") return fixed;
-    var recent = cardStatements(rows, card).filter(function (r) { return isActive(r) && r.estimate !== ASSUMED; }).slice(-6);
+    var statements = cardStatements(rows, card);
+    var recent = statements.filter(function (r) { return isActive(r) && r.estimate !== ASSUMED; }).slice(-6);
     if (!recent.length) return fixed;
     var sum = recent.reduce(function (n, r) { return n - r.amount; }, 0);
+    // What a month on the card came to: the statement, plus anything paid
+    // early before it closed (the bank had already taken that off).
+    var earlies = earlyPayments(rows, card);
+    if (earlies.length) {
+      var taken = coveredDues(statements, card), dueOf = {};
+      Object.keys(taken).forEach(function (key) { dueOf[taken[key].id] = Number(key); });
+      recent.forEach(function (r) {
+        if (r.id in dueOf) sum += paidBetween(earlies, previousDue(card, dueOf[r.id]), closeBefore(card, dueOf[r.id]));
+      });
+    }
     return { cents: divRound(sum, recent.length), basis: "average", count: recent.length };
   }
   function cardForecast(rows, start, end) {
@@ -513,20 +563,30 @@ var Engine = (function () {
       if (!isActive(card)) return;
       var est = cardEstimate(rows, card);
       if (!est) return;
-      var taken = coveredDues(cardStatements(rows, card), card);
+      var taken = coveredDues(cardStatements(rows, card), card), earlies = earlyPayments(rows, card);
       dueDates(card, start, end).forEach(function (due) {
         if (due in taken) return;
-        var row = Row("est-" + card.id + "-" + iso(due), "onetime", due, card.description + " payment", "creditcard", -est.cents);
-        row.estimated = true; row.card = card.id;
+        var off = earlies.length ? Math.min(paidBetween(earlies, previousDue(card, due), due), est.cents) : 0;
+        var row = Row("est-" + card.id + "-" + iso(due), "onetime", due, card.description + " payment", "creditcard", -(est.cents - off));
+        row.estimated = true; row.card = card.id; row.early = off;
         out.push(row);
       });
     });
     return out;
   }
-  function nextPayment(rows, card, today) {
-    var due = dueDates(card, today, addMonths(today, 2))[0];
-    return { due: due, close: closeBefore(card, due), entered: statementFor(rows, card, due), estimate: cardEstimate(rows, card) };
+  // The card payment for one due date: entered or estimated, and what is left
+  // of it (amount, cents) after early payments. amount is null with neither.
+  function paymentOn(rows, card, due) {
+    var close = closeBefore(card, due), entered = statementFor(rows, card, due), est = cardEstimate(rows, card);
+    var earlies = earlyPayments(rows, card), full, paid;
+    if (entered) { full = -entered.amount; paid = entered.estimate === ASSUMED ? 0 : paidBetween(earlies, close, due); }
+    else if (est) { full = est.cents; paid = paidBetween(earlies, previousDue(card, due), due); }
+    else return { due: due, close: close, entered: null, estimate: null, early: paidBetween(earlies, previousDue(card, due), due), amount: null };
+    var off = Math.max(Math.min(paid, full), 0);
+    return { due: due, close: close, entered: entered, estimate: est, early: off, amount: full - off };
   }
+  function nextPayment(rows, card, today) { return paymentOn(rows, card, dueDates(card, today, addMonths(today, 2))[0]); }
+  function earlyTarget(card, day) { return dueDates(card, day, addMonths(day, 2))[0]; }
   // Estimates count from the latest balance onward.
   function since(rows, today) { var base = anchor(rows); return base ? Math.min(base.date, today) : today; }
   // Due dates since the latest balance with no statement entered, through the next three months.
@@ -724,6 +784,81 @@ var Engine = (function () {
     var out = {};
     book.values.slice().sort(function (a, b) { return cmp(a.date, b.date); }).forEach(function (v) { out[v.account] = v; });
     return out;
+  }
+  // ---- history: everything here only reads the book.
+  var GROWTH_MONTHS = [3, 6, 12], GROWTH_GRACE = 15, CHART_ENTRIES = 24;
+  // [{snap, change}] for every entry after the first, oldest first.
+  function changes(snaps) {
+    return snaps.slice(1).map(function (s, i) { return { snap: s, change: s.net - snaps[i].net }; });
+  }
+  // Growth over roughly the last `months` months as a yearly rate, measured
+  // from the entry closest to that many months before the latest one, over
+  // the real number of days between them: (latest / earlier) ^ (365 / days) - 1.
+  function growth(snaps, months) {
+    if (!snaps.length) return null;
+    var last = snaps[snaps.length - 1], wanted = addMonths(last.date, -months), base = null;
+    // The entry closest to the mark, as long as it is no more than GROWTH_GRACE days short of it.
+    snaps.slice(0, -1).forEach(function (s) {
+      if (s.date - wanted > GROWTH_GRACE) return;
+      if (base === null || Math.abs(s.date - wanted) < Math.abs(base.date - wanted)) base = s;
+    });
+    var out = { months: months, wanted: wanted, since: null, days: 0, change: null, percent: null };
+    if (!base) return out;
+    out.since = base.date; out.days = last.date - base.date; out.change = last.net - base.net;
+    if (base.net > 0 && last.net > 0 && out.days > 0) {
+      var rate = (Math.pow(last.net / base.net, 365 / out.days) - 1) * 100;
+      if (Math.abs(rate) < 1000000) out.percent = Math.floor(rate * 10 + 0.5) / 10;
+    }
+    return out;
+  }
+  function percentText(value) {
+    var text = commas(Math.abs(value).toFixed(1).split(".")[0]) + "." + Math.abs(value).toFixed(1).split(".")[1] + "%";
+    return value < 0 ? "\u2212" + text : value > 0 ? "+" + text : text;
+  }
+  function standing(book, day) {
+    var out = {};
+    book.values.slice().sort(function (a, b) { return cmp(a.date, b.date); }).forEach(function (v) { if (v.date <= day) out[v.account] = v; });
+    return out;
+  }
+  // Every account as it stood on `day`: {account, amount, recorded, previous (null if none yet), change}.
+  function holdings(book, day) {
+    var earlier = book.values.filter(function (v) { return v.date < day; }).map(function (v) { return v.date; });
+    var now = standing(book, day), before = earlier.length ? standing(book, Math.max.apply(null, earlier)) : {};
+    return Object.keys(now).map(function (name) {
+      var v = now[name], prior = before[name] || null;
+      return { account: findAccount(book, name) || { name: name, kind: "asset", status: "active" }, amount: v.amount, recorded: v.date,
+               previous: prior ? prior.amount : null, change: v.amount - (prior ? prior.amount : 0) };
+    }).sort(function (a, b) {
+      return cmp(a.account.kind !== "asset" ? 1 : 0, b.account.kind !== "asset" ? 1 : 0) || cmp(a.account.name.toLowerCase(), b.account.name.toLowerCase());
+    });
+  }
+  // [{value, change (null for the first)}] for one account, newest first.
+  function accountHistory(book, name) {
+    var account = findAccount(book, name);
+    if (!account) return [];
+    var own = book.values.filter(function (v) { return v.account === account.name; }).sort(function (a, b) { return cmp(a.date, b.date); });
+    return own.map(function (v, i) { return { value: v, change: i ? v.amount - own[i - 1].amount : null }; }).reverse();
+  }
+  function round3(n) { return Math.round(n * 1000) / 1000; }
+  // Bars for the change at each entry, in a 1000x300 SVG box.
+  function buildChangeChart(list) {
+    var shown = list.slice(-CHART_ENTRIES);
+    if (!shown.length) return null;
+    var values = shown.map(function (c) { return c.change / 100; });
+    var ticks = niceTicks(Math.min.apply(null, values.concat([0])), Math.max.apply(null, values.concat([0])));
+    var yMin = ticks[0], yMax = ticks[ticks.length - 1];
+    function y(value) { return (1 - (value - yMin) / (yMax - yMin)) * 300; }
+    var slot = 1000 / shown.length, zero = y(0);
+    return {
+      bars: shown.map(function (c, i) {
+        var top = y(values[i]);
+        return { x: round3(i * slot + slot * 0.15), w: round3(slot * 0.7), y: round3(Math.min(top, zero)), h: round3(Math.max(Math.abs(top - zero), 1.5)),
+                 up: c.change >= 0, day: iso(c.snap.date), date: c.snap.date, title: fmtDate(c.snap.date) + ": " + money(c.change, true) };
+      }),
+      zero: Math.round(zero * 10) / 10, grid: ticks.map(function (t) { return Math.round(y(t) * 10) / 10; }),
+      yLabels: ticks.slice().reverse().map(moneyShort),
+      first: fmtDate(shown[0].snap.date), last: fmtDate(shown[shown.length - 1].snap.date), shown: shown.length, total: list.length
+    };
   }
   function record(book, day, entries) {
     var keep = book.values.filter(function (v) { return !(v.date === day && Object.prototype.hasOwnProperty.call(entries, v.account)); });
@@ -990,11 +1125,14 @@ var Engine = (function () {
     takeSnapshot: takeSnapshot, undoSnapshot: undoSnapshot, snapshotHistory: snapshotHistory,
     categoryPeriods: categoryPeriods, averageMonthly: averageMonthly, splitOnetime: splitOnetime,
     findAccount: findAccount, accountActive: accountActive, series: series, latestValues: latestValues, record: record,
+    GROWTH_MONTHS: GROWTH_MONTHS, changes: changes, growth: growth, percentText: percentText, holdings: holdings,
+    accountHistory: accountHistory, buildChangeChart: buildChangeChart,
     addAccount: addAccount, editAccount: editAccount, deleteAccount: deleteAccount, deleteDate: deleteDate,
     networthCsvText: networthCsvText, parseNetworthCsv: parseNetworthCsv,
     ESTIMATES: ESTIMATES, CARD_DATE: CARD_DATE, ASSUMED: ASSUMED, cards: cards, dueDates: dueDates, closeBefore: closeBefore,
     cardStatements: cardStatements, statementFor: statementFor, cardEstimate: cardEstimate, forecastRows: forecastRows,
-    nextPayment: nextPayment, openDueDates: openDueDates, pendingStatements: pendingStatements,
+    nextPayment: nextPayment, paymentOn: paymentOn, earlyTarget: earlyTarget, earlyPayments: earlyPayments,
+    statementReductions: statementReductions, EARLY: EARLY, openDueDates: openDueDates, pendingStatements: pendingStatements,
     PAY_FREQUENCIES: PAY_FREQUENCIES, plain: plain, pays: pays, paydays: paydays, paychecks: paychecks, payEstimate: payEstimate,
     nextPaycheck: nextPaycheck, openPaydays: openPaydays, pendingPaychecks: pendingPaychecks,
     niceTicks: niceTicks, buildChart: buildChart, sampleData: sampleData

@@ -17,6 +17,46 @@
     <div class="px-4 py-3"><dt class="text-[13px] text-muted">Debts</dt><dd class="mt-0.5 text-lg font-semibold {{ 'text-debit' if now.debts > 0 }}">{{ money(now.debts) }}</dd></div>
   </dl>
 </section>
+{% if growth %}
+<section class="mt-9">
+  <h2 class="section-title">Growth per year</h2>
+  <p class="hint mt-1">How fast your net worth has been growing over each stretch, as a yearly rate. Each is measured up to your latest entry, {{ fmt_date(now.date) }}.</p>
+  <dl class="mt-3 grid divide-y divide-rule rounded-2xl bg-surface ring-1 ring-rule sm:grid-cols-3 sm:divide-x sm:divide-y-0">
+    {% for g in growth %}
+    <div class="px-4 py-3">
+      <dt class="text-[13px] text-muted">{{ g.months }} months</dt>
+      {% if g.since is none %}
+      <dd class="mt-0.5 text-lg font-semibold text-muted">Not yet</dd>
+      <dd class="text-[13px] text-muted">Needs an entry from around {{ fmt_date(g.wanted) }} or earlier</dd>
+      {% else %}
+      <dd class="mt-0.5 text-lg font-semibold {{ 'text-debit' if g.change < 0 else 'text-gain' if g.change > 0 }}">{% if g.percent is not none %}{{ percent(g.percent) }} a year{% else %}{{ money(g.change, signed=True) }}{% endif %}</dd>
+      <dd class="text-[13px] text-muted">{% if g.percent is not none %}{{ money(g.change, signed=True) }} since {{ fmt_date(g.since) }}{% else %}Since {{ fmt_date(g.since) }}. No yearly rate while net worth is zero or below.{% endif %}</dd>
+      {% endif %}
+    </div>
+    {% endfor %}
+  </dl>
+</section>
+{% endif %}
+
+{% if change_chart %}
+<section class="mt-9">
+  <h2 class="section-title">Change at each entry</h2>
+  <p class="hint mt-1">How much your net worth rose or fell from one entry to the next. {% if change_chart.total > change_chart.shown %}Showing the latest {{ change_chart.shown }} of {{ change_chart.total }}. {% endif %}Choose a bar to see that entry.</p>
+  <div class="mt-4 flex gap-2">
+    <div class="-my-1.5 flex h-44 shrink-0 flex-col justify-between text-right text-[11px] text-muted" aria-hidden="true">
+      {% for label in change_chart.y_labels %}<span>{{ label }}</span>{% endfor %}
+    </div>
+    <div class="min-w-0 flex-1">
+      <svg viewBox="0 0 1000 300" preserveAspectRatio="none" class="h-44 w-full overflow-visible" role="img" aria-label="Change in net worth at each entry from {{ change_chart.first }} to {{ change_chart.last }}">
+        {% for gy in change_chart.grid %}<line x1="0" x2="1000" y1="{{ gy }}" y2="{{ gy }}" class="stroke-rule" stroke-width="1" vector-effect="non-scaling-stroke"/>{% endfor %}
+        {% for b in change_chart.bars %}<a href="{{ url_for('networth_entry', day=b.day) }}"><title>{{ b.title }}</title><rect x="{{ b.x }}" y="{{ b.y }}" width="{{ b.w }}" height="{{ b.h }}" class="{{ 'fill-gain' if b.up else 'fill-debit' }} hover:opacity-70"/></a>{% endfor %}
+        <line x1="0" x2="1000" y1="{{ change_chart.zero }}" y2="{{ change_chart.zero }}" class="stroke-muted" stroke-width="1" vector-effect="non-scaling-stroke"/>
+      </svg>
+      <div class="mt-2 flex justify-between text-[11px] text-muted" aria-hidden="true"><span>{{ change_chart.first }}</span><span>{{ change_chart.last }}</span></div>
+    </div>
+  </div>
+</section>
+{% endif %}
 {% else %}
 <section>
   <h1 class="text-3xl font-bold tracking-tight">Track your net worth</h1>
@@ -95,14 +135,17 @@
 {% if snaps %}
 <section class="mt-9">
   <h2 class="section-title">Snapshots</h2>
+  <p class="hint mt-1">Every date you recorded balances. Choose one to see what each account stood at.</p>
   <ul class="panel mt-3 divide-y divide-rule">
     {% for s in snaps %}
-    <li class="flex items-center gap-3 px-4 py-3">
-      <div class="min-w-0 flex-1">
-        <div class="font-medium">{{ fmt_date(s.date) }}</div>
-        <div class="text-[13px] text-muted">{% if not loop.last %}{{ money(s.net - snaps[loop.index].net, signed=True) }}{% else %}First snapshot{% endif %}</div>
-      </div>
-      <div class="text-right font-semibold {{ 'text-debit' if s.net < 0 }}">{{ money(s.net) }}</div>
+    <li class="flex items-center gap-3 pr-4">
+      <a href="{{ url_for('networth_entry', day=s.date.isoformat()) }}" class="row-link min-w-0 flex-1">
+        <div class="min-w-0 flex-1">
+          <div class="font-medium">{{ fmt_date(s.date) }}</div>
+          <div class="text-[13px] text-muted">{% if not loop.last %}{{ money(s.net - snaps[loop.index].net, signed=True) }}{% else %}First snapshot{% endif %}</div>
+        </div>
+        <div class="text-right font-semibold {{ 'text-debit' if s.net < 0 }}">{{ money(s.net) }}</div>
+      </a>
       <form method="post" action="{{ url_for('networth_delete_date', day=s.date.isoformat()) }}" data-confirm="Remove every balance recorded on {{ fmt_date(s.date) }}?">
         {{ csrf() }}
         <button class="-mr-2 flex h-11 w-11 items-center justify-center text-muted hover:text-debit" aria-label="Remove balances from {{ fmt_date(s.date) }}">

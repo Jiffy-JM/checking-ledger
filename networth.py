@@ -14,11 +14,12 @@ from __future__ import annotations
 import csv
 import io
 import logging
+import math
 from dataclasses import dataclass, field, replace
 from datetime import date
 from decimal import Decimal
 
-from ledger_core import (ZERO, CsvFile, atomic_write, clean_text, lookup, parse_amount_text,
+from ledger_core import (ZERO, CsvFile, add_months, atomic_write, clean_text, lookup, parse_amount_text,
                          parse_date_text, q, read_csv_dicts)
 
 log = logging.getLogger("ledger.networth")
@@ -237,3 +238,96 @@ def delete_account(book: Book, name: str) -> Book:
 
 def delete_date(book: Book, day: date) -> Book:
     return Book(list(book.accounts), [v for v in book.values if v.date != day])
+
+
+# -------------------------------------------------------------- history
+# Everything below only reads the book. Nothing here changes what is saved.
+
+GROWTH_MONTHS = (3, 6, 12)
+GROWTH_GRACE = 15     # days an entry may fall short of the 3, 6 or 12 months and still be used
+CHART_ENTRIES = 24   # the change chart shows this many of the latest entries
+
+
+def changes(snaps) -> list:
+    """[(snapshot, change in net worth since the entry before)] for every
+    entry after the first, oldest first."""
+    return [(s, q(s.net - snaps[i].net)) for i, s in enumerate(snaps[1:])]
+
+
+@dataclass(frozen=True)
+class Growth:
+    months: int
+    wanted: date                    # the latest entry's date, less this many months
+    since: date | None = None       # the entry it is measured from; None with no entry old enough
+    days: int = 0
+    change: Decimal | None = None   # dollars gained or lost since then
+    percent: float | None = None    # growth per year, one decimal; None when it can't be a percent
+
+
+def growth(snaps, months: int) -> Growth | None:
+    """Growth over roughly the last ``months`` months, as a yearly rate.
+
+    Measured from the entry closest to that many months before your latest
+    one. Entries are rarely exactly three months apart, so one up to
+    GROWTH_GRACE days short of the mark still counts. The rate uses the real
+    number of days between the two entries:
+    (latest / earlier) ^ (365 / days) - 1. A percent only makes sense when
+    net worth is above zero at both ends."""
+    if not snaps:
+        return None
+    last = snaps[-1]
+    wanted = add_months(last.date, -months)
+    old_enough = [s for s in snaps[:-1] if (s.date - wanted).days <= GROWTH_GRACE]
+    base = min(old_enough, key=lambda s: (abs((s.date - wanted).days), s.date), default=None)
+    if base is None:
+        return Growth(months, wanted)
+    days = (last.date - base.date).days
+    percent = None
+    if base.net > 0 and last.net > 0 and days > 0:
+        rate = ((float(last.net) / float(base.net)) ** (365 / days) - 1) * 100
+        if abs(rate) < 1_000_000:
+            percent = math.floor(rate * 10 + 0.5) / 10
+    return Growth(months, wanted, base.date, days, q(last.net - base.net), percent)
+
+
+@dataclass(frozen=True)
+class Holding:
+    account: Account
+    amount: Decimal           # what the account stood at on the entry's date
+    recorded: date            # when that figure was typed in (earlier, if carried forward)
+    previous: Decimal | None  # what it stood at on the entry before; None if it had no balance yet
+
+    @property
+    def change(self) -> Decimal:
+        return q(self.amount - (self.previous or ZERO))
+
+
+def _standing(book: Book, day: date) -> dict:
+    """{account name: its latest Value on or before ``day``}."""
+    out = {}
+    for v in sorted(book.values, key=lambda v: v.date):
+        if v.date <= day:
+            out[v.account] = v
+    return out
+
+
+def holdings(book: Book, day: date) -> list:
+    """Every account as it stood on ``day``, assets first, then by name."""
+    earlier = [v.date for v in book.values if v.date < day]
+    now, before = _standing(book, day), _standing(book, max(earlier)) if earlier else {}
+    out = []
+    for name, v in now.items():
+        account = book.find(name) or Account(name, "asset")
+        prior = before.get(name)
+        out.append(Holding(account, q(v.amount), v.date, q(prior.amount) if prior else None))
+    return sorted(out, key=lambda h: (h.account.kind != "asset", h.account.name.lower()))
+
+
+def account_history(book: Book, name: str) -> list:
+    """[(Value, change since the one before or None)] for one account, newest first."""
+    account = book.find(name)
+    if account is None:
+        return []
+    own = sorted((v for v in book.values if v.account == account.name), key=lambda v: v.date)
+    out = [(v, q(v.amount - own[i - 1].amount) if i else None) for i, v in enumerate(own)]
+    return list(reversed(out))
