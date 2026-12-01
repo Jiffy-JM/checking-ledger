@@ -51,6 +51,7 @@ PAY_WEEKS = {"weekly": (1, 1), "biweekly": (2, 1), "monthly": (52, 12)}
 PAY_SPAN = {"weekly": 7, "biweekly": 14, "monthly": 31}   # days in one pay period, at most
 ASSUMED = "assumed"   # a one-time row that was an estimate when its balance period closed
 EARLY = "early"       # a one-time row that pays part of a card ahead of its due date
+OPEN = "open"         # a card statement entered before it closed: the balance as you expected it, not as printed
 ESTIMATES = {"average": "Recent statements", "fixed": "A set amount"}
 CARD_DATE = date(2000, 1, 1)   # card rows have no date of their own; this keeps sorting simple
 CATEGORIES = {
@@ -181,7 +182,7 @@ class Row:
     card: str = ""          # one-time rows: the id of the card this statement belongs to
     close_day: int = 0      # card rows: day of the month the statement closes
     due_day: int = 0        # card rows: day of the month payment is due
-    estimate: str = ""      # card rows: "average" or "fixed"; one-time rows: "assumed", "early", or blank
+    estimate: str = ""      # card rows: "average" or "fixed"; one-time rows: "assumed", "early", "open", or blank
     pay: str = ""           # one-time rows: the id of the hourly pay this paycheck belongs to
     hours: Decimal = ZERO   # pay rows: hours in a usual week; paycheck rows: hours worked, if entered
     rate: Decimal = ZERO    # pay rows: hourly rate
@@ -284,7 +285,7 @@ def row_from_dict(raw: dict, strict: bool = True) -> Row:
     mark = str(raw.get("estimate") or "").strip().lower()
     card = clean_id(raw.get("card"))
     # An early payment only means something on a card, and is money out.
-    mark = mark if mark == ASSUMED or (mark == EARLY and card and amount < 0) else ""
+    mark = mark if mark == ASSUMED or (mark in (EARLY, OPEN) and card and amount < 0) else ""
     return Row(rid, rtype, day, description, category, amount, freq, status,
                card=card, pay=clean_id(raw.get("pay")), hours=hours, estimate=mark)
 
@@ -571,11 +572,12 @@ def total(events) -> Decimal:
 # An early payment is a one-time row marked "early": money sent to the card
 # ahead of a due date. It leaves your account on its own date, and the same
 # amount comes off the card payment it counts toward:
-#   * a statement you entered: early payments dated after that statement
-#     closed, through its due date. Earlier ones are already inside the
-#     statement balance the bank printed.
-#   * an estimate: early payments dated after the previous due date,
-#     through this one.
+#   * a statement you entered after it closed: early payments dated after
+#     the close, through its due date. Earlier ones are already inside the
+#     balance the bank printed.
+#   * a statement entered before it closed (marked "open"), or an estimate:
+#     early payments dated after the previous due date, through this one.
+#     Nothing was printed yet, so nothing has been taken off.
 # A card payment never goes below zero; anything paid beyond it is not
 # carried to the next month.
 
@@ -628,6 +630,14 @@ def previous_due(card: Row, due: date) -> date:
     return _clamp_day(prev.year, prev.month, card.due_day)
 
 
+def early_window(card: Row, due: date, statement: Row | None) -> date:
+    """Early payments dated after this day, through ``due``, come off the
+    payment due then."""
+    if statement is not None and statement.estimate != OPEN:
+        return close_before(card, due)
+    return previous_due(card, due)
+
+
 def statement_reductions(rows) -> dict:
     """{statement row id: how much of it was paid early}, for statements you
     entered. Assumed rows are left alone: they were saved already reduced."""
@@ -641,7 +651,7 @@ def statement_reductions(rows) -> dict:
         for due, r in covered_dues(card_statements(rows, card), card).items():
             if r.estimate == ASSUMED or r.amount >= 0:
                 continue
-            paid = paid_between(earlies, close_before(card, due), due)
+            paid = paid_between(earlies, early_window(card, due, r), due)
             if paid > 0:
                 out[r.id] = min(paid, -r.amount)
     return out
@@ -693,7 +703,8 @@ def card_estimate(rows, card: Row) -> Estimate | None:
         due_of = {r.id: due for due, r in covered_dues(statements, card).items()}
         for r in recent:
             due = due_of.get(r.id)
-            if due is not None:
+            # An open statement is already what the month came to.
+            if due is not None and r.estimate != OPEN:
                 sum_ += paid_between(earlies, previous_due(card, due), close_before(card, due))
     return Estimate(q(sum_ / len(recent)), "average", len(recent))
 
@@ -733,7 +744,7 @@ def payment_on(rows, card: Row, due: date) -> NextPayment:
     earlies = early_payments(rows, card)
     if entered is not None:
         full = -entered.amount
-        paid = ZERO if entered.estimate == ASSUMED else paid_between(earlies, close, due)
+        paid = ZERO if entered.estimate == ASSUMED else paid_between(earlies, early_window(card, due, entered), due)
     elif est is not None:
         full, paid = est.amount, paid_between(earlies, previous_due(card, due), due)
     else:

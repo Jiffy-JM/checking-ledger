@@ -1068,7 +1068,7 @@
         // Statements already entered stay as ordinary one-time transactions.
         state.rows = state.rows.filter(function (r) { return r !== card; });
         // Early payments become ordinary one-time transactions too.
-        state.rows.forEach(function (r) { if (r.card === card.id) { r.card = ""; if (r.estimate === E.EARLY) r.estimate = ""; } });
+        state.rows.forEach(function (r) { if (r.card === card.id) { r.card = ""; if (r.estimate === E.EARLY || r.estimate === E.OPEN) r.estimate = ""; } });
         flash("Deleted " + card.description + ".");
       }
       go({ name: "transactions" });
@@ -1081,6 +1081,8 @@
         return go({ name: "card", cardId: card.id, statementAmount: text, errors: { statement: "Enter the statement balance, like 1461.05." } });
       var row = E.Row(E.newId(), "onetime", due, card.description + " payment", "creditcard", -cents);
       row.card = card.id;
+      // Entered before the statement closed: early payments since the last due date still come off it.
+      row.estimate = E.closeBefore(card, due) > state.today ? E.OPEN : "";
       state.rows.push(row);
       flash("Saved the " + card.description + " statement: " + E.money(cents) + " due " + E.fmtDate(due) + ".");
       go({ name: "transactions" });
@@ -1139,7 +1141,13 @@
         row.description = x.description; row.category = x.category; row.date = x.date; row.amount = x.amount; row.frequency = x.frequency;
         // Saving an assumed estimate means you've corrected it. An early payment
         // stays one while it is still money out to its card.
-        row.estimate = row.estimate === E.EARLY && x.amount < 0 ? E.EARLY : "";
+        var keep = (row.estimate === E.EARLY || row.estimate === E.OPEN) && x.amount < 0 ? row.estimate : "";
+        if (keep === E.OPEN) {
+          // Saved again after its statement closed: now it's the printed balance.
+          var openCard = findCard(row.card);
+          if (!openCard || E.closeBefore(openCard, x.date) <= state.today) keep = "";
+        }
+        row.estimate = keep;
         flash("Saved " + x.description + ".");
       } else {
         state.rows.push(E.Row(E.newId(), kind, x.date, x.description, x.category, x.amount, x.frequency));

@@ -220,6 +220,7 @@ def test_the_preview_agrees_on_early_payments(day, tmp_path):
                       + "p1,recurring,2026-11-20,Paycheck,income,1500.00,biweekly,active,,,,\n"
                       + early("2026-11-24", "100.00") + early("2026-11-30", "75.50", "e2")
                       + early("2027-01-10", "999.00", "e3") + early("2027-02-01", "120.00", "e4")
+                      + "s3,onetime,2027-01-22,Visa payment,creditcard,-450.00,,active,visa,,,open\n"
                       + "e5,onetime,2026-12-15,Store early payment,creditcard,-60.00,,active,store,,,early\n"
                       + "e6,onetime,2027-01-31,Store early payment,creditcard,-500.00,,active,store,,,early\n", encoding="utf-8")
     subprocess.run(["node", str(ROOT / "tests" / "preview_dump.js"), day, str(tmp_path), str(source)], check=True, timeout=60)
@@ -229,4 +230,74 @@ def test_the_preview_agrees_on_early_payments(day, tmp_path):
     js = json.loads((tmp_path / "js.json").read_text(encoding="utf-8"))
     side = python_side(date.fromisoformat(day), parsed, book)
     assert differences(js, side) == []
-    assert side["paid_off"] == {"s2": "75.50"} and any(row[-2] != "0.00" for row in side["cards"])
+    assert side["paid_off"] == {"s2": "75.50", "s3": "450.00"} and any(row[-2] != "0.00" for row in side["cards"])
+
+
+# ------------------------------------------- a statement entered before it closed
+
+VIDEO = HEAD + """b1,balance,2026-11-30,Starting balance,,1000.00,,active,,,,
+p1,recurring,2026-12-07,Paycheck,income,1000.00,biweekly,active,,,,
+visa,card,,Visa,,0,,active,,5,25,average
+"""
+
+
+@pytest.fixture
+def video(tmp_path):
+    """The screen recording: Visa closes the 5th and is due the 25th. On Nov 30
+    the Dec 25 statement (closing Dec 5) is entered at 1,000, then 500 is paid
+    early on Nov 30 and 500 on Dec 1."""
+    (tmp_path / "ledger.csv").write_text(VIDEO, encoding="utf-8")
+    c = create_app(data_dir=str(tmp_path), password="", today=lambda: TODAY).test_client()
+    c.token = re.search(r'name="_csrf" value="([^"]+)"', c.get("/cards/visa").get_data(as_text=True)).group(1)
+    c.ledger = core.Ledger(str(tmp_path / "ledger.csv"))
+    return c
+
+
+def test_early_payments_come_off_a_statement_entered_before_it_closed(video):
+    video.post("/cards/visa/statement", data={"_csrf": video.token, "due": "2026-12-25", "amount": "1000"})
+    statement = next(r for r in video.ledger.load() if r.card == "visa")
+    assert (statement.estimate, statement.amount) == (core.OPEN, D("-1000.00"))
+    for day in ("2026-11-30", "2026-12-01"):
+        video.post("/cards/visa/early", data={"_csrf": video.token, "date": day, "amount": "500"})
+    rows = video.ledger.load()
+    nxt = core.next_payment(rows, visa(rows), TODAY)
+    assert (nxt.due, nxt.early, nxt.amount) == (date(2026, 12, 25), D("1000.00"), D("0.00"))
+    # Over the month the money leaves once: 1,000 early, nothing more on the 25th.
+    assert core.end_of_day(rows, date(2026, 12, 25)) == D("1000.00") - 1000 + 1000 + 1000
+    assert "Next payment, due Dec 25, 2026: $0.00 (statement of $1,000.00, less $1,000.00 paid early)" in text(video.get("/cards/visa"))
+    # The figure typed is what the month came to, so it is averaged as typed.
+    assert core.card_estimate(rows, visa(rows)).amount == D("1000.00")
+
+
+def test_a_statement_entered_after_it_closed_keeps_the_printed_rule(video):
+    later = create_app(data_dir=str(video.ledger.path.rsplit("/", 1)[0]), password="", today=lambda: date(2026, 12, 6)).test_client()
+    token = re.search(r'name="_csrf" value="([^"]+)"', later.get("/cards/visa").get_data(as_text=True)).group(1)
+    later.post("/cards/visa/statement", data={"_csrf": token, "due": "2026-12-25", "amount": "1000"})
+    statement = next(r for r in video.ledger.load() if r.card == "visa")
+    assert statement.estimate == ""
+    rows = video.ledger.load() + [core.Row("e1", "onetime", date(2026, 12, 1), "Visa early payment", "creditcard", D("-500.00"), card="visa", estimate=core.EARLY),
+                                  core.Row("e2", "onetime", date(2026, 12, 10), "Visa early payment", "creditcard", D("-200.00"), card="visa", estimate=core.EARLY)]
+    # Dec 1 was before the close, so the printed 1,000 already reflects it; Dec 10 comes off.
+    assert core.payment_on(rows, visa(rows), date(2026, 12, 25)).amount == D("800.00")
+
+
+def test_saving_an_open_statement_after_it_closes_makes_it_the_printed_one(video):
+    video.post("/cards/visa/statement", data={"_csrf": video.token, "due": "2026-12-25", "amount": "1000"})
+    statement = next(r for r in video.ledger.load() if r.card == "visa")
+    form = {"_csrf": video.token, "description": "Visa payment", "direction": "out", "amount": "950",
+            "category": "creditcard", "date": "2026-12-25"}
+    video.post(f"/transactions/{statement.id}", data=form)
+    assert next(r for r in video.ledger.load() if r.id == statement.id).estimate == core.OPEN     # still before Dec 5
+    later = create_app(data_dir=str(video.ledger.path.rsplit("/", 1)[0]), password="", today=lambda: date(2026, 12, 6)).test_client()
+    token = re.search(r'name="_csrf" value="([^"]+)"', later.get("/cards/visa").get_data(as_text=True)).group(1)
+    later.post(f"/transactions/{statement.id}", data={**form, "_csrf": token, "amount": "900"})
+    saved = next(r for r in video.ledger.load() if r.id == statement.id)
+    assert (saved.estimate, saved.amount) == ("", D("-900.00"))
+
+
+def test_the_open_mark_survives_the_file_and_needs_a_card():
+    parsed, errors = core.parse_ledger_csv(VIDEO + "s1,onetime,2026-12-25,Visa payment,creditcard,-1000.00,,active,visa,,,open\n"
+                                                   "x1,onetime,2026-12-25,Loose,creditcard,-5.00,,active,,,,open\n")
+    assert errors == [] and {r.id: r.estimate for r in parsed if r.type == "onetime"} == {"s1": core.OPEN, "x1": ""}
+    text_ = core.to_csv_text(parsed)
+    assert core.to_csv_text(core.parse_ledger_csv(text_)[0]) == text_ and ",open" in text_

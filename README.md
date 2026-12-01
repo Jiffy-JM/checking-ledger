@@ -242,7 +242,7 @@ Both files live in `data/`.
 | status      | `active` or `paused` |
 | card        | on a one-time row: the id of the card this statement is for |
 | close_day, due_day | on a card row: the days of the month its statement closes and payment is due |
-| estimate    | on a card row: `average` (recent statements) or `fixed` (the row's amount); on a one-time row: `assumed` if it was an estimate saved by a balance update, or `early` for an early payment toward the card named in `card` |
+| estimate    | on a card row: `average` (recent statements) or `fixed` (the row's amount); on a one-time row: `assumed` if it was an estimate saved by a balance update, `early` for an early payment toward the card named in `card`, or `open` for a statement entered before it closed |
 | pay         | on a one-time row: the id of the hourly pay this paycheck is for |
 | hours, rate, percent | on a pay row: hours in a usual week, hourly rate, and starting take-home percent; `hours` on a paycheck row is the hours worked |
 
@@ -310,12 +310,14 @@ averages.
 
 **Paying a card early.** Open the card and use "Pay early" to record money
 you sent ahead of the due date. It leaves your balance on the date you paid,
-and the same amount comes off the card payment it counts toward: every early
-payment since the previous due date for an estimate, or only those made
-after the statement closed once you've entered the statement (earlier ones
-are already inside the balance the bank printed). A payment never goes below
-zero and nothing carries to the next month. In the file these are one-time
-rows marked `early`.
+and the same amount comes off the card payment it counts toward. For an
+estimate, or a statement you entered before it closed, that's every early
+payment since the previous due date. For a statement entered after it
+closed, it's only those made after the close, because earlier ones are
+already inside the balance the bank printed. A payment never goes below zero
+and nothing carries to the next month. In the file, early payments are
+one-time rows marked `early`, and statements entered before they closed are
+marked `open` until you edit them after the closing date.
 
 **What if** on Overview tries a one-off amount without saving it. The chart
 redraws with a dashed line showing the projection without it. "Keep it"

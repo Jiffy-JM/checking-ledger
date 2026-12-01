@@ -648,8 +648,11 @@ def create_app(data_dir: str | None = None, password: str | None = None, today=N
         if amount is None or amount <= 0 or due not in core.open_due_dates(rows, card, today):
             return card_page(card, errors={"statement": "Enter the statement balance, like 1461.05."},
                              statement_amount=text)
+        # Entered before the statement closed: early payments made since the
+        # last due date still come off it.
+        mark = core.OPEN if core.close_before(card, due) > today else ""
         row = core.Row(core.new_id(), "onetime", due, f"{card.description} payment", "creditcard", -amount,
-                       card=card.id)
+                       card=card.id, estimate=mark)
         ledger.update(lambda current: current + [row])
         flash(f"Saved the {card.description} statement: {money(amount)} due {fmt_date(due)}.", "ok")
         return redirect(url_for("transactions"))
@@ -693,7 +696,7 @@ def create_app(data_dir: str | None = None, password: str | None = None, today=N
             removed["card"] = find_card(rows, card_id)
             # Statements already entered stay as ordinary one-time transactions.
             # Early payments become ordinary one-time transactions too.
-            return [core.replace(r, card="", estimate="" if r.estimate == core.EARLY else r.estimate)
+            return [core.replace(r, card="", estimate="" if r.estimate in (core.EARLY, core.OPEN) else r.estimate)
                     if r.card == card_id else r for r in rows if r.id != card_id]
         ledger.update(change)
         flash(f"Deleted {removed['card'].description}.", "ok")
@@ -919,7 +922,12 @@ def create_app(data_dir: str | None = None, password: str | None = None, today=N
                     target = find_row(rows, row_id)
                     # Saving an assumed estimate means you've corrected it: it's now a real entry.
                     # An early payment stays one while it is still money out to its card.
-                    keep = core.EARLY if target.estimate == core.EARLY and values["amount"] < 0 else ""
+                    keep = target.estimate if target.estimate in (core.EARLY, core.OPEN) and values["amount"] < 0 else ""
+                    if keep == core.OPEN:
+                        # Saved again after its statement closed: now it's the printed balance.
+                        card = next((c for c in core.cards(rows) if c.id == target.card), None)
+                        if card is None or core.close_before(card, values["date"]) <= today_fn():
+                            keep = ""
                     return [core.replace(r, **values, estimate=keep) if r is target else r for r in rows]
                 ledger.update(change)
                 flash(f"Saved {values['description']}.", "ok")

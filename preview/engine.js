@@ -11,6 +11,7 @@ var Engine = (function () {
   var PAY_SPAN = { weekly: 7, biweekly: 14, monthly: 31 };   // days in one pay period, at most
   var ASSUMED = "assumed";   // a one-time row that was an estimate when its balance period closed
   var EARLY = "early";       // a one-time row that pays part of a card ahead of its due date
+  var OPEN = "open";         // a card statement entered before it closed
   var ESTIMATES = { average: "Recent statements", fixed: "A set amount" };
   var CATEGORIES = { income: "Income", bill: "Bill", creditcard: "Credit card", transfer: "Transfer", investment: "Investment" };
   var FREQUENCIES = { weekly: "Weekly", biweekly: "Every 2 weeks", monthly: "Monthly", annually: "Yearly" };
@@ -245,7 +246,7 @@ var Engine = (function () {
     row.card = cleanId(raw.card); row.pay = cleanId(raw.pay);
     var mark = String(get(raw, "estimate")).trim().toLowerCase();
     // An early payment only means something on a card, and is money out.
-    row.estimate = mark === ASSUMED || (mark === EARLY && row.card && amount < 0) ? mark : "";
+    row.estimate = mark === ASSUMED || ((mark === EARLY || mark === OPEN) && row.card && amount < 0) ? mark : "";
     return row;
   }
   function cleanId(text) {
@@ -488,8 +489,9 @@ var Engine = (function () {
   // An early payment is a one-time row marked "early": money sent to the card
   // ahead of a due date. It leaves the account on its own date, and the same
   // amount comes off the card payment it counts toward: for a statement you
-  // entered, early payments dated after it closed, through its due date; for
-  // an estimate, those dated after the previous due date, through this one.
+  // entered after it closed, early payments dated after the close, through its
+  // due date; for an estimate or a statement entered before it closed ("open"),
+  // those dated after the previous due date, through this one.
   // A card payment never goes below zero, and nothing is carried over.
   function earlyPayments(rows, card) {
     return rows.filter(function (r) { return r.type === "onetime" && r.card === card.id && r.estimate === EARLY && isActive(r) && !r.estimated; })
@@ -502,6 +504,9 @@ var Engine = (function () {
     var p = parts(due), q = parts(addMonths(D(p.y, p.m, 1), -1));
     return clampDay(q.y, q.m, card.dueDay);
   }
+  function earlyWindow(card, due, statement) {
+    return statement && statement.estimate !== OPEN ? closeBefore(card, due) : previousDue(card, due);
+  }
   // {statement row id: cents of it paid early}, for statements you entered.
   function statementReductions(rows) {
     var out = {};
@@ -513,7 +518,7 @@ var Engine = (function () {
       Object.keys(taken).forEach(function (key) {
         var due = Number(key), r = taken[key];
         if (r.estimate === ASSUMED || r.amount >= 0) return;
-        var paid = paidBetween(earlies, closeBefore(card, due), due);
+        var paid = paidBetween(earlies, earlyWindow(card, due, r), due);
         if (paid > 0) out[r.id] = Math.min(paid, -r.amount);
       });
     });
@@ -552,7 +557,7 @@ var Engine = (function () {
       var taken = coveredDues(statements, card), dueOf = {};
       Object.keys(taken).forEach(function (key) { dueOf[taken[key].id] = Number(key); });
       recent.forEach(function (r) {
-        if (r.id in dueOf) sum += paidBetween(earlies, previousDue(card, dueOf[r.id]), closeBefore(card, dueOf[r.id]));
+        if (r.id in dueOf && r.estimate !== OPEN) sum += paidBetween(earlies, previousDue(card, dueOf[r.id]), closeBefore(card, dueOf[r.id]));
       });
     }
     return { cents: divRound(sum, recent.length), basis: "average", count: recent.length };
@@ -579,7 +584,7 @@ var Engine = (function () {
   function paymentOn(rows, card, due) {
     var close = closeBefore(card, due), entered = statementFor(rows, card, due), est = cardEstimate(rows, card);
     var earlies = earlyPayments(rows, card), full, paid;
-    if (entered) { full = -entered.amount; paid = entered.estimate === ASSUMED ? 0 : paidBetween(earlies, close, due); }
+    if (entered) { full = -entered.amount; paid = entered.estimate === ASSUMED ? 0 : paidBetween(earlies, earlyWindow(card, due, entered), due); }
     else if (est) { full = est.cents; paid = paidBetween(earlies, previousDue(card, due), due); }
     else return { due: due, close: close, entered: null, estimate: null, early: paidBetween(earlies, previousDue(card, due), due), amount: null };
     var off = Math.max(Math.min(paid, full), 0);
@@ -1132,7 +1137,7 @@ var Engine = (function () {
     ESTIMATES: ESTIMATES, CARD_DATE: CARD_DATE, ASSUMED: ASSUMED, cards: cards, dueDates: dueDates, closeBefore: closeBefore,
     cardStatements: cardStatements, statementFor: statementFor, cardEstimate: cardEstimate, forecastRows: forecastRows,
     nextPayment: nextPayment, paymentOn: paymentOn, earlyTarget: earlyTarget, earlyPayments: earlyPayments,
-    statementReductions: statementReductions, EARLY: EARLY, openDueDates: openDueDates, pendingStatements: pendingStatements,
+    statementReductions: statementReductions, EARLY: EARLY, OPEN: OPEN, openDueDates: openDueDates, pendingStatements: pendingStatements,
     PAY_FREQUENCIES: PAY_FREQUENCIES, plain: plain, pays: pays, paydays: paydays, paychecks: paychecks, payEstimate: payEstimate,
     nextPaycheck: nextPaycheck, openPaydays: openPaydays, pendingPaychecks: pendingPaychecks,
     niceTicks: niceTicks, buildChart: buildChart, sampleData: sampleData
